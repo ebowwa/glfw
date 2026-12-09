@@ -35,6 +35,7 @@
 
 #include <mach/mach.h>
 #include <mach/mach_error.h>
+#include <pthread.h>
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <Kernel/IOKit/hidsystem/IOHIDUsageTables.h>
@@ -45,6 +46,7 @@
 typedef struct _GLFWjoyelementNS
 {
     IOHIDElementRef native;
+    uint32_t        page;
     uint32_t        usage;
     int             index;
     long            minimum;
@@ -53,12 +55,154 @@ typedef struct _GLFWjoyelementNS
 } _GLFWjoyelementNS;
 
 
+// DualSense connected over Bluetooth
+//
+// The controller streams input report 0x31, which its report descriptor does not
+// describe (it only covers the USB report 0x01, with the whole 0x31 report as an
+// opaque vendor field).  macOS nevertheless fills the report 0x01 element values
+// from the stream and gets them wrong (face buttons stuck on, triggers swapped),
+// so the raw report is parsed instead.  Layout from the Linux driver
+// (drivers/hid/hid-playstation.c, struct dualsense_input_report):
+//
+//   [0]     report id 0x31
+//   [1]     sequence tag
+//   [2..5]  x, y, rx, ry       left and right stick, 0..255
+//   [6..7]  z, rz              L2 and R2, 0..255
+//   [8]     sequence
+//   [9]     hat in the low nibble (0..7, 8 neutral), Square/Cross/Circle/Triangle
+//   [10]    L1, R1, L2, R2, Create, Options, L3, R3
+//   [11]    PS, touchpad, mute button
+//
+#define DS_VENDOR 0x054c
+#define DS_PRODUCT 0x0ce6
+#define DS_REPORT_ID 0x31
+#define DS_REPORT_SIZE ((CFIndex) sizeof(((_GLFWjoystickNS*) 0)->rawReport))
+
+// Input reports are delivered by a run loop source that only fires while its run
+// loop waits, and pollEventsNS never waits.  Devices that need raw reports are
+// therefore scheduled on a run loop owned by a dedicated thread, so that the
+// main thread only ever reads the most recent report.
+//
+static CFRunLoopRef reportRunLoop = NULL;
+static pthread_mutex_t reportLoopLock;
+static pthread_cond_t  reportLoopCond;
+static GLFWbool        reportLoopReady = GLFW_FALSE;
+static pthread_t      reportThread;
+
+static void* reportThreadMain(void* unused)
+{
+    pthread_mutex_lock(&reportLoopLock);
+    reportRunLoop = CFRunLoopGetCurrent();
+    reportLoopReady = GLFW_TRUE;
+    pthread_cond_broadcast(&reportLoopCond);
+    pthread_mutex_unlock(&reportLoopLock);
+
+    CFRunLoopRun();
+    return NULL;
+}
+
+static GLFWbool startReportThread(void)
+{
+    if (reportRunLoop)
+        return GLFW_TRUE;
+
+    pthread_mutex_lock(&reportLoopLock);
+    if (!reportLoopReady)
+    {
+        if (pthread_create(&reportThread, NULL, reportThreadMain, NULL) != 0)
+        {
+            pthread_mutex_unlock(&reportLoopLock);
+            return GLFW_FALSE;
+        }
+        while (!reportLoopReady)
+            pthread_cond_wait(&reportLoopCond, &reportLoopLock);
+    }
+    pthread_mutex_unlock(&reportLoopLock);
+    return GLFW_TRUE;
+}
+
+static void stopReportThread(void)
+{
+    if (reportRunLoop)
+    {
+        CFRunLoopStop(reportRunLoop);
+        pthread_join(reportThread, NULL);
+        reportRunLoop = NULL;
+        reportLoopReady = GLFW_FALSE;
+    }
+}
+
+// Returns the value the specified element would have in the last raw report
+//
+// The elements are those of report 0x01 as enumerated by macOS: buttons 1-14 are
+// Square, Cross, Circle, Triangle, L1, R1, L2, R2, Create, Options, L3, R3, PS and
+// touchpad; X and Y are the left stick, Z and Rz the right stick and Rx and Ry the
+// triggers, matching the controller's gamepad mapping.
+//
+static long getDualSenseValue(_GLFWjoystick* js, _GLFWjoyelementNS* element)
+{
+    const uint8_t* r = js->ns.rawReport;
+    long value = element->minimum;
+
+    pthread_mutex_lock(&js->ns.rawReportLock);
+    if (element->page == kHIDPage_GenericDesktop)
+    {
+        switch (element->usage)
+        {
+            case kHIDUsage_GD_X:           value = r[2];                   break;
+            case kHIDUsage_GD_Y:           value = r[3];                   break;
+            case kHIDUsage_GD_Z:           value = r[4];                   break;  // right stick x
+            case kHIDUsage_GD_Rz:          value = r[5];                   break;  // right stick y
+            case kHIDUsage_GD_Rx:          value = r[6];                   break;  // L2
+            case kHIDUsage_GD_Ry:          value = r[7];                   break;  // R2
+            case kHIDUsage_GD_Hatswitch:   value = r[9] & 0x0f;            break;
+        }
+    }
+    else if (element->page == kHIDPage_Button && element->usage >= 1 && element->usage <= 14)
+    {
+        // Bit masks per button usage, in order 1..14
+        static const uint8_t masks[14] =
+        {
+            0x10, 0x20, 0x40, 0x80,  // Square, Cross, Circle, Triangle
+            0x01, 0x02, 0x04, 0x08,  // L1, R1, L2, R2
+            0x10, 0x20, 0x40, 0x80,  // Create, Options, L3, R3
+            0x01, 0x02               // PS, touchpad
+        };
+        const int byte = (element->usage <= 4) ? 9 : (element->usage <= 12 ? 10 : 11);
+        if (r[byte] & masks[element->usage - 1])
+            value = element->minimum + 1;
+    }
+    pthread_mutex_unlock(&js->ns.rawReportLock);
+    return value;
+}
+
+static void dualsenseReportCallback(void* context,
+                                    IOReturn result,
+                                    void* sender,
+                                    IOHIDReportType type,
+                                    uint32_t reportID,
+                                    uint8_t* report,
+                                    CFIndex reportLength)
+{
+    // Publish the report; anything but a complete DualSense report is ignored
+    _GLFWjoystick* js = (_GLFWjoystick*) context;
+    if (reportID != DS_REPORT_ID || reportLength != DS_REPORT_SIZE)
+        return;
+
+    pthread_mutex_lock(&js->ns.rawReportLock);
+    memcpy(js->ns.rawReport, report, sizeof(js->ns.rawReport));
+    pthread_mutex_unlock(&js->ns.rawReportLock);
+}
+
 // Returns the value of the specified element of the specified joystick
 //
 static long getElementValue(_GLFWjoystick* js, _GLFWjoyelementNS* element)
 {
     IOHIDValueRef valueRef;
     long value = 0;
+
+    if (js->ns.rawInput)
+        return getDualSenseValue(js, element);
 
     if (js->ns.device)
     {
@@ -97,6 +241,22 @@ static CFComparisonResult compareElements(const void* fp,
 static void closeJoystick(_GLFWjoystick* js)
 {
     _glfwInputJoystick(js, GLFW_DISCONNECTED);
+    if (js->ns.rawInput && js->ns.device)
+    {
+        IOHIDDeviceRef device = js->ns.device;
+        IOHIDDeviceClose(device, kIOHIDOptionsTypeNone);
+        if (reportRunLoop)
+        {
+            // Unscheduling must happen on the run loop the device is scheduled on
+            CFRetain(device);
+            CFRunLoopPerformBlock(reportRunLoop, kCFRunLoopDefaultMode, ^{
+                IOHIDDeviceUnscheduleFromRunLoop(device, reportRunLoop,
+                                                 kCFRunLoopDefaultMode);
+                CFRelease(device);
+            });
+            CFRunLoopWakeUp(reportRunLoop);
+        }
+    }
 
     for (int i = 0;  i < CFArrayGetCount(js->ns.axes);  i++)
         _glfw_free((void*) CFArrayGetValueAtIndex(js->ns.axes, i));
@@ -253,6 +413,7 @@ static void matchCallback(void* context,
         {
             _GLFWjoyelementNS* element = _glfw_calloc(1, sizeof(_GLFWjoyelementNS));
             element->native  = native;
+            element->page    = page;
             element->usage   = usage;
             element->index   = (int) CFArrayGetCount(target);
             element->minimum = IOHIDElementGetLogicalMin(native);
@@ -279,6 +440,32 @@ static void matchCallback(void* context,
     js->ns.axes    = axes;
     js->ns.buttons = buttons;
     js->ns.hats    = hats;
+
+    // A DualSense over Bluetooth needs its raw input report (see above)
+    property = IOHIDDeviceGetProperty(device, CFSTR(kIOHIDTransportKey));
+    if (vendor == DS_VENDOR && product == DS_PRODUCT && property &&
+        CFGetTypeID(property) == CFStringGetTypeID() &&
+        CFStringCompare((CFStringRef) property, CFSTR("Bluetooth"), 0) == kCFCompareEqualTo)
+    {
+        if (startReportThread() &&
+            IOHIDDeviceOpen(device, kIOHIDOptionsTypeNone) == kIOReturnSuccess)
+        {
+            if (!js->ns.rawReportLockInit)
+            {
+                pthread_mutex_init(&js->ns.rawReportLock, NULL);
+                js->ns.rawReportLockInit = GLFW_TRUE;
+            }
+            IOHIDDeviceRegisterInputReportCallback(device,
+                                                   js->ns.rawReportInput,
+                                                   sizeof(js->ns.rawReportInput),
+                                                   dualsenseReportCallback,
+                                                   js);
+            IOHIDDeviceScheduleWithRunLoop(device,
+                                           reportRunLoop,
+                                           kCFRunLoopDefaultMode);
+            js->ns.rawInput = GLFW_TRUE;
+        }
+    }
 
     _glfwInputJoystick(js, GLFW_CONNECTED);
 }
@@ -389,6 +576,8 @@ void _glfwTerminateJoysticksCocoa(void)
         if (_glfw.joysticks[jid].connected)
             closeJoystick(&_glfw.joysticks[jid]);
     }
+
+    stopReportThread();
 
     if (_glfw.ns.hidManager)
     {

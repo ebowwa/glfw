@@ -39,6 +39,14 @@ typedef struct _GLFWjoystickNS
     CFMutableArrayRef   axes;
     CFMutableArrayRef   buttons;
     CFMutableArrayRef   hats;
+    // Set for a DualSense connected over Bluetooth, whose element values macOS
+    // synthesises incorrectly; element values are then taken from the raw input
+    // report below instead (see cocoa_joystick.m)
+    GLFWbool            rawInput;
+    GLFWbool            rawReportLockInit;
+    pthread_mutex_t     rawReportLock;
+    uint8_t             rawReportInput[78];   // IOHIDDevice's report buffer
+    uint8_t             rawReport[78];        // last complete report, guarded by rawReportLock
 } _GLFWjoystickNS;
 
 GLFWbool _glfwInitJoysticksCocoa(void);
